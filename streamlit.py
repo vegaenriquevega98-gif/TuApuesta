@@ -1,153 +1,124 @@
-import math
 import streamlit as st
+from PIL import Image
+from google import genai
+from google.genai import types
+import json
 import pandas as pd
-import numpy as np
-import plotly.express as px
-import plotly.graph_objects as go
 
-st.set_page_config(page_title="Football Historical Analytics", layout="wide")
+# Configuración de la página
+st.set_page_config(page_title="Verificador de Stop", page_icon="📝", layout="wide")
+st.title("📝 Verificador Automático de Stop")
+st.markdown("Escanea o sube la foto de la hoja, detecta cualquier tipo de letra y calcula el puntaje automáticamente.")
 
-LIGAS = {
-    "Premier League (Inglaterra)": "E0",
-    "LaLiga (España)": "SP1",
-    "Serie A (Italia)": "I1",
-    "Bundesliga (Alemania)": "D1",
-    "Ligue 1 (Francia)": "F1",
-}
-
-TEMPORADAS = {
-    "2026/2027": "2627",
-    "2025/2026": "2526",
-    "2024/2025": "2425",
-    "2023/2024": "2324",
-    "2022/2023": "2223",
-}
-
-
-def poisson_pmf(k: int, lam: float) -> float:
-    if lam <= 0:
-        return 1.0 if k == 0 else 0.0
-    return (lam ** k) * math.exp(-lam) / math.factorial(k)
-
-
-@st.cache_data(ttl=3600)
-def cargar_datos_historicos(codigo_liga: str, codigos_temp: list[str]) -> pd.DataFrame:
-    frames = []
-    for temp in codigos_temp:
-        url = f"https://www.football-data.co.uk/mmz4281/{temp}/{codigo_liga}.csv"
-        try:
-            df = pd.read_csv(url, encoding="latin1")
-            df["Temporada"] = f"20{temp[:2]}/20{temp[2:]}"
-            frames.append(df)
-        except Exception:
-            continue
-    if not frames:
-        return pd.DataFrame()
-    data = pd.concat(frames, ignore_index=True)
-    cols_base = [
-        "Temporada", "Date", "HomeTeam", "AwayTeam",
-        "FTHG", "FTAG", "FTR", "HS", "AS", "HST", "AST", "HC", "AC",
-    ]
-    cols_disponibles = [c for c in cols_base if c in data.columns]
-    data = data[cols_disponibles].dropna(subset=["HomeTeam", "AwayTeam", "FTHG", "FTAG"])
-    data["Date"] = pd.to_datetime(data["Date"], dayfirst=True, errors="coerce")
-    return data.sort_values("Date", ascending=False)
-
-
-def calcular_metricas_poisson(df: pd.DataFrame, local: str, visita: str):
-    media_goles_local = df["FTHG"].mean()
-    media_goles_visita = df["FTAG"].mean()
-
-    df_local = df[df["HomeTeam"] == local]
-    df_visita = df[df["AwayTeam"] == visita]
-
-    ataque_local = (df_local["FTHG"].mean() / media_goles_local) if len(df_local) else 1.0
-    defensa_local = (df_local["FTAG"].mean() / media_goles_visita) if len(df_local) else 1.0
-
-    ataque_visita = (df_visita["FTAG"].mean() / media_goles_visita) if len(df_visita) else 1.0
-    defensa_visita = (df_visita["FTHG"].mean() / media_goles_local) if len(df_visita) else 1.0
-
-    lambda_local = ataque_local * defensa_visita * media_goles_local
-    lambda_visita = ataque_visita * defensa_local * media_goles_visita
-
-    max_goles = 7
-    matriz = np.outer(
-        [poisson_pmf(i, lambda_local) for i in range(max_goles)],
-        [poisson_pmf(j, lambda_visita) for j in range(max_goles)],
-    )
-    prob_1 = np.tril(matriz, -1).sum()
-    prob_x = np.trace(matriz)
-    prob_2 = np.triu(matriz, 1).sum()
-
-    return lambda_local, lambda_visita, prob_1, prob_x, prob_2, matriz
-
-
-st.title("Panel de Análisis Histórico de Fútbol")
-
+# --- BARRA LATERAL: CONFIGURACIÓN ---
 with st.sidebar:
-    st.header("Filtros Históricos")
-    liga_nombre = st.selectbox("Competición", list(LIGAS.keys()))
-    temps_sel = st.multiselect(
-        "Temporadas a incluir",
-        list(TEMPORADAS.keys()),
-        default=["2026/2027", "2025/2026"],
+    st.header("⚙️ Configuración")
+    api_key = st.text_input("API Key de Gemini", type="password", help="Obtén tu clave en Google AI Studio")
+    
+    st.subheader("Reglas de la ronda")
+    letra_ronda = st.text_input("Letra de la ronda", max_chars=1, value="A").upper()
+    puntos_correcta = st.number_input("Puntos por palabra correcta", value=100, step=10)
+    
+    categorias_input = st.text_area(
+        "Categorías (separadas por coma)",
+        value="Nombre, Apellido, Ciudad o País, Animal, Fruta o Verdura, Color, Cosa u Objeto"
     )
+    categorias = [c.strip() for c in categorias_input.split(",") if c.strip()]
 
-if not temps_sel:
-    st.warning("Selecciona al menos una temporada en el panel lateral.")
-    st.stop()
+# --- CAPTURA O SUBIDA DE IMAGEN ---
+st.subheader("1. Escanea o sube la hoja")
+metodo = st.radio("Elige cómo ingresar la hoja:", ["Usar cámara", "Subir imagen"], horizontal=True)
 
-df_hist = cargar_datos_historicos(LIGAS[liga_nombre], [TEMPORADAS[t] for t in temps_sel])
+imagen_bytes = None
+imagen_pil = None
 
-if df_hist.empty:
-    st.error("No se pudieron recuperar datos para la combinación seleccionada.")
-    st.stop()
+if metodo == "Usar cámara":
+    foto = st.camera_input("Toma una foto clara de la hoja")
+    if foto is not None:
+        imagen_pil = Image.open(foto)
+else:
+    archivo = st.file_uploader("Sube una foto de la hoja", type=["jpg", "jpeg", "png"])
+    if archivo is not None:
+        imagen_pil = Image.open(archivo)
 
-equipos = sorted(df_hist["HomeTeam"].unique())
-col1, col2 = st.columns(2)
-equipo_local = col1.selectbox("Equipo Local", equipos, index=0)
-equipo_visita = col2.selectbox("Equipo Visitante", equipos, index=min(1, len(equipos) - 1))
+if imagen_pil:
+    st.image(imagen_pil, caption="Hoja cargada", width=450)
 
-lam_l, lam_v, p1, px_prob, p2, matriz_prob = calcular_metricas_poisson(df_hist, equipo_local, equipo_visita)
+# --- ANÁLISIS Y PUNTUACIÓN ---
+def analizar_hoja(img: Image.Image, letra: str, lista_categorias: list, puntos: int, key: str):
+    client = genai.Client(api_key=key)
+    
+    prompt = f"""
+    Eres un juez experto del juego de mesa 'Stop' (Tutti Frutti / Basta).
+    Analiza la imagen de esta hoja escrita a mano (puede tener letra cursiva, imprenta o desordenada).
+    
+    La letra obligatoria de esta ronda es: '{letra}'.
+    Las categorías a evaluar son: {', '.join(lista_categorias)}.
+    
+    Para cada categoría, haz lo siguiente:
+    1. Transcribe exactamente la palabra que el jugador escribió en esa casilla (si está vacía o ilegible, pon "").
+    2. Verifica si la palabra es válida en español, si pertenece a la categoría y si empieza con la letra '{letra}'.
+    3. Asigna {puntos} puntos si es correcta, o 0 puntos si es incorrecta, está vacía o no empieza con '{letra}'.
+    4. Da una breve razón (ej. "Correcta", "No empieza con {letra}", "No es un animal", "Vacía").
 
-m1, m2, m3, m4, m5 = st.columns(5)
-m1.metric("Goles Esperados Local (λ)", f"{lam_l:.2f}")
-m2.metric("Goles Esperados Visita (λ)", f"{lam_v:.2f}")
-m3.metric("Prob. Victoria Local", f"{p1*100:.1f}%")
-m4.metric("Prob. Empate", f"{px_prob*100:.1f}%")
-m5.metric("Prob. Victoria Visita", f"{p2*100:.1f}%")
-
-tab1, tab2, tab3 = st.tabs(["Matriz de Marcadores", "Historial Directo (H2H)", "Tendencia de Goles"])
-
-with tab1:
-    fig_heat = go.Figure(
-        data=go.Heatmap(
-            z=matriz_prob * 100,
-            x=[f"Visita {i}" for i in range(7)],
-            y=[f"Local {i}" for i in range(7)],
-            text=np.round(matriz_prob * 100, 1),
-            texttemplate="%{text}%",
-            colorscale="Blues",
+    Responde ÚNICAMENTE con un JSON válido que sea una lista de objetos con esta estructura exacta:
+    [
+      {{
+        "categoria": "Nombre",
+        "palabra_leida": "Alejandro",
+        "valida": true,
+        "puntaje": {puntos},
+        "razon": "Correcta"
+      }}
+    ]
+    """
+    
+    response = client.models.generate_content(
+        model="gemini-2.5-flash",
+        contents=[img, prompt],
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            temperature=0.1,
         )
     )
-    fig_heat.update_layout(title="Probabilidad de Marcador Exacto (%)", height=450)
-    st.plotly_chart(fig_heat, use_container_width=True)
+    return json.loads(response.text)
 
-with tab2:
-    h2h = df_hist[
-        ((df_hist["HomeTeam"] == equipo_local) & (df_hist["AwayTeam"] == equipo_visita))
-        | ((df_hist["HomeTeam"] == equipo_visita) & (df_hist["AwayTeam"] == equipo_local))
-    ]
-    st.dataframe(h2h, use_container_width=True, hide_index=True)
+if st.button("🔍 Analizar y Puntuar Hoja", type="primary", disabled=(imagen_pil is None)):
+    if not api_key:
+        st.error("Por favor ingresa tu API Key de Gemini en la barra lateral.")
+    elif not letra_ronda:
+        st.error("Por favor indica la letra de la ronda.")
+    else:
+        with st.spinner("Leyendo la letra a mano y verificando palabras..."):
+            try:
+                resultados = analizar_hoja(imagen_pil, letra_ronda, categorias, puntos_correcta, api_key)
+                st.session_state["resultados_stop"] = resultados
+            except Exception as e:
+                st.error(f"Ocurrió un error al analizar la imagen: {e}")
 
-with tab3:
-    ultimos = df_hist[(df_hist["HomeTeam"] == equipo_local) | (df_hist["AwayTeam"] == equipo_local)].head(15).copy()
-    ultimos["Goles_Equipo"] = np.where(ultimos["HomeTeam"] == equipo_local, ultimos["FTHG"], ultimos["FTAG"])
-    fig_line = px.bar(
-        ultimos.sort_values("Date"),
-        x="Date",
-        y="Goles_Equipo",
-        color="Temporada",
-        title=f"Últimos 15 partidos de {equipo_local} (Goles anotados)",
+# --- MOSTRAR RESULTADOS EDITABLES ---
+if "resultados_stop" in st.session_state:
+    st.subheader("2. Resultados y Puntuación")
+    st.info("Puedes editar manualmente cualquier palabra o puntaje en la tabla si deseas hacer un ajuste.")
+    
+    df = pd.DataFrame(st.session_state["resultados_stop"])
+    
+    df_editado = st.data_editor(
+        df,
+        column_config={
+            "categoria": st.column_config.TextColumn("Categoría", disabled=True),
+            "palabra_leida": st.column_config.TextColumn("Palabra detectada"),
+            "valida": st.column_config.CheckboxColumn("¿Válida?"),
+            "puntaje": st.column_config.NumberColumn("Puntaje", step=10),
+            "razon": st.column_config.TextColumn("Motivo / Observación"),
+        },
+        use_container_width=True,
+        hide_index=True
     )
-    st.plotly_chart(fig_line, use_container_width=True)
+    
+    total_puntos = int(df_editado["puntaje"].sum())
+    palabras_validas = int(df_editado["valida"].sum())
+    
+    col1, col2 = st.columns(2)
+    col1.metric("Puntaje Total de la Ronda", f"{total_puntos} pts")
+    col2.metric("Palabras Correctas", f"{palabras_validas} / {len(df_editado)}")
